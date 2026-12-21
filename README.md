@@ -4,13 +4,16 @@ A demo REST API showing how to build a multi-tenant LLM application with LangCha
 
 ## Setup
 
-**Prerequisites:** [Ollama](https://ollama.com) installed with models pulled.
+**Prerequisites:** [Ollama](https://ollama.com) installed with models pulled, and Docker for Redis.
 
 ```bash
 ollama pull mistral
 ollama pull nomic-embed-text   # required for RAG
 uv sync
 ollama serve
+
+# Start Redis (required for conversation history)
+docker run -d -p 6379:6379 redis
 ```
 
 ## REST API
@@ -28,8 +31,9 @@ Swagger UI: http://localhost:8000/docs
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/health` | Health check |
-| POST | `/api/v1/chat` | Async chat, returns full response + token counts |
+| POST | `/api/v1/chat` | Simple async chat, returns full response + token counts |
 | POST | `/api/v1/chat/stream` | Streaming chat via SSE |
+| POST | `/api/v1/chat/contextual` | Chat with Redis history + RAG context |
 | POST | `/api/v1/rag/ingest` | Ingest text into vector store |
 | POST | `/api/v1/rag/query` | Query vector store with RAG |
 
@@ -74,6 +78,28 @@ curl -X POST http://localhost:8000/api/v1/rag/query \
   -d '{"question": "What does LangChain support?"}'
 ```
 
+**Contextual chat with history + RAG (order-123 scenario)**
+```bash
+# Step 1 — ingest order data into vector store
+curl -X POST http://localhost:8000/api/v1/rag/ingest \
+  -H "Content-Type: application/json" \
+  -H "X-Tenant-ID: tenant_a" \
+  -d '{"content": "Order-123 placed on Dec 1. Delayed due to storm. New delivery date Dec 25."}'
+
+# Step 2 — Day 1: ask about the order
+curl -X POST http://localhost:8000/api/v1/chat/contextual \
+  -H "Content-Type: application/json" \
+  -H "X-Tenant-ID: tenant_a" \
+  -d '{"question": "Why is order-123 delayed?", "user_id": "gowtham", "use_rag": true, "collection_name": "tenant_a"}'
+
+# Step 3 — Day 2: come back and ask a follow-up
+# Redis history may be gone, but RAG still finds order-123 data from Chroma
+curl -X POST http://localhost:8000/api/v1/chat/contextual \
+  -H "Content-Type: application/json" \
+  -H "X-Tenant-ID: tenant_a" \
+  -d '{"question": "When will it be delivered?", "user_id": "gowtham", "use_rag": true, "collection_name": "tenant_a"}'
+```
+
 ### Production Features
 
 | Feature | Implementation |
@@ -85,19 +111,30 @@ curl -X POST http://localhost:8000/api/v1/rag/query \
 | Request tracing | `X-Request-ID` header on all responses |
 | Token tracking | Input/output tokens per request via `BaseCallbackHandler` |
 | RAG | Chroma vector store + `nomic-embed-text` embeddings |
+| Conversation history | Redis (last 10 messages, 24h TTL) + in-memory archive |
 | Multi-tenant | `X-Tenant-ID` header → per-tenant LLM + RAG config |
 
 ### Project Structure
 
 ```
 src/langchain_app/
-├── main.py                  # Learning examples (basic → advanced)
-├── multi_tenant_llm.py      # Multi-tenant routing reference
 ├── models/                  # Pydantic request/response schemas
-├── core/                    # LLM factory, retry, token tracking, tenant config
-├── rag/                     # RAG ingest + retrieval pipeline
+├── core/
+│   ├── config.py            # Tenant registry (provider, model, fallback)
+│   ├── llm_factory.py       # Async LLM factory with retry + fallback + history
+│   ├── history.py           # Redis short-term history + in-memory archive
+│   ├── retry.py             # tenacity retry decorator
+│   └── tokens.py            # Token tracking callback
+├── rag/
+│   ├── ingestor.py          # text → split → embed → Chroma
+│   └── retriever.py         # Chroma retrieval + RAG chain
 ├── observability/           # Structured logging + request tracing middleware
-└── api/                     # FastAPI app, routers, dependencies
+└── api/
+    ├── app.py               # FastAPI factory + middleware + error handler
+    ├── dependencies.py      # Tenant resolution via X-Tenant-ID header
+    └── routers/
+        ├── chat.py          # /chat, /chat/stream, /chat/contextual
+        └── rag.py           # /rag/ingest, /rag/query
 ```
 
 ### Environment Variables

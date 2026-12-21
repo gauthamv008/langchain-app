@@ -69,3 +69,27 @@ async def aquery_rag(
         "answer": answer,
         "sources": [doc.page_content[:200] + "..." for doc in retrieved_docs],
     }
+
+
+async def get_rag_context(
+    question: str,
+    collection_name: str,
+    config: TenantConfig,
+    k: int = 4,
+) -> tuple[str, list[str]]:
+    """
+    Retrieves relevant chunks from Chroma for a question.
+    Returns (formatted_context_string, source_snippets).
+    Used by /chat/contextual to fetch context before calling the LLM.
+    """
+    embeddings = OllamaEmbeddings(model=config.embedding_model, base_url=config.base_url)
+    vectorstore = Chroma(
+        collection_name=collection_name,
+        embedding_function=embeddings,
+        persist_directory=CHROMA_PERSIST_PATH,
+    )
+    retriever = vectorstore.as_retriever(search_kwargs={"k": k})
+    docs = await retriever.ainvoke(question)
+    context = _format_docs(docs)
+    sources = [doc.page_content[:200] + "..." for doc in docs]
+    return context, sources

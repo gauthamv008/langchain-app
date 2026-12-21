@@ -4,6 +4,9 @@ from typing import Optional
 
 class ChatRequest(BaseModel):
     question: str
+    user_id: str = "anonymous"           # identifies the conversation / user
+    use_rag: bool = False                 # set True to search vector store
+    collection_name: Optional[str] = None
     stream: bool = False
 
 

@@ -3,6 +3,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.runnables import RunnableConfig
+from langchain_core.messages import HumanMessage, AIMessage
 from .config import TenantConfig
 from .retry import llm_retry
 from .tokens import TokenTrackingCallback
@@ -90,3 +91,56 @@ async def ainvoke_with_retry(
             result = await _invoke(llm)
             return result, tracker
         raise
+
+
+async def ainvoke_with_history_and_rag(
+    config: TenantConfig,
+    question: str,
+    user_id: str,
+    request_id: str,
+    rag_context: str = "",
+) -> tuple[str, TokenTrackingCallback]:
+    """
+    Full contextual chat:
+    1. Load last 10 messages from Redis
+    2. Inject RAG context into system prompt
+    3. Send history + context + question to LLM
+    4. Save question+answer back to Redis + archive
+    """
+    from .history import get_last_n_messages, save_message_pair
+
+    # Step 1 — load recent history from Redis
+    recent_messages = get_last_n_messages(user_id, n=10)
+
+    # Step 2+3 — build prompt: system (with RAG context) + history + new question
+    messages = [
+        ("system", "You are a helpful assistant.\n\nRelevant context:\n{rag_context}"),
+    ]
+    # Inject history messages (Human/AI turns)
+    for msg in recent_messages:
+        if isinstance(msg, HumanMessage):
+            messages.append(("human", msg.content))
+        elif isinstance(msg, AIMessage):
+            messages.append(("ai", msg.content))
+
+    messages.append(("human", "{question}"))
+    prompt = ChatPromptTemplate.from_messages(messages)
+
+    tracker = TokenTrackingCallback(config.tenant_id, request_id)
+    runnable_config = RunnableConfig(callbacks=[tracker])
+    llm = build_llm(config)
+    chain = prompt | llm | StrOutputParser()
+
+    @llm_retry
+    async def _invoke():
+        return await chain.ainvoke(
+            {"question": question, "rag_context": rag_context or "No additional context."},
+            config=runnable_config,
+        )
+
+    answer = await _invoke()
+
+    # Step 4 — save to Redis + in-memory archive
+    save_message_pair(user_id, question, answer)
+
+    return answer, tracker
